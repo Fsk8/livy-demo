@@ -1,90 +1,124 @@
-use reqwest;
 use serde::{Deserialize, Serialize};
-use std::env;
+use std::io::{self, Read};
 
-#[derive(Deserialize, Debug)]
-struct BinanceResponse {
-    symbol: String,
-    price: String,
+#[derive(Deserialize, Default)]
+struct Input {
+    // params esperados: { "symbol": "BTC-USD" }  (opcional)
+    symbol: Option<String>,
 }
 
-#[derive(Serialize, Debug)]
-struct PriceFeedResult {
+// por si alguna integración envolviera en { "params": { ... } }
+#[derive(Deserialize)]
+struct Wrapper {
+    params: Option<Input>,
+}
+
+#[derive(Serialize)]
+struct Out {
+    success: bool,
     symbol: String,
-    price_usd: f64,
-    raw_price: String,
-    timestamp: String,
-    source: String,
-    certified: bool,
+    price: Option<String>,
+    source: &'static str,
+    message: String,
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("BTC Price Feed Certification Function");
+async fn main() {
+    // 1) Lee stdin completo (puede venir vacío en la consola)
+    let mut buf = String::new();
+    let _ = io::stdin().read_to_string(&mut buf);
 
-    // Check for optional symbol parameter (default to BTCUSDT)
-    let args: Vec<String> = env::args().collect();
-    let mut symbol = "BTCUSDT".to_string();
+    // 2) Intenta parsear como Wrapper, luego como Input, o default
+    let input = parse_input(&buf);
 
-    for arg in args.iter().skip(1) {
-        if arg.starts_with("--symbol=") {
-            symbol = arg.split('=').nth(1).unwrap_or("BTCUSDT").to_uppercase();
-            break;
-        }
+    // 3) Normaliza símbolo (default BTC-USD)
+    let mut sym = input.symbol.unwrap_or_else(|| "BTC-USD".to_string());
+    sym = sym.trim().to_string();
+    if let Some(pos) = sym.find(' ') {
+        // quita adornos tipo " (default)"
+        sym.truncate(pos);
+    }
+    if sym.is_empty() {
+        sym = "BTC-USD".to_string();
     }
 
-    println!("Fetching price for symbol: {}", symbol);
+    // 4) Mapea pares comunes a CoinGecko
+    //    (para demo, soportamos BTC-USD y ETH-USD; otros caen a BTC-USD)
+    let (id, vs) = match sym.as_str() {
+        "BTC-USD" | "BTCUSD" => ("bitcoin", "usd"),
+        "ETH-USD" | "ETHUSD" => ("ethereum", "usd"),
+        _ => ("bitcoin", "usd"),
+    };
 
-    // Make API call to Binance
-    let url = format!("https://api.binance.com/api/v3/ticker/price?symbol={}", symbol);
-    println!("API endpoint: {}", url);
+    // 5) Pide a CoinGecko (más permisivo que Coinbase)
+    let url = format!(
+        "https://api.coingecko.com/api/v3/simple/price?ids={id}&vs_currencies={vs}"
+    );
 
-    let client = reqwest::Client::new();
-    let response = client.get(&url).send().await?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .unwrap();
 
-    // Check if the request was successful
-    if !response.status().is_success() {
-        eprintln!("API request failed with status: {}", response.status());
-        std::process::exit(1);
-    }
-
-    // Parse the JSON response
-    let binance_data: BinanceResponse = response.json().await?;
-    println!("Raw API response: symbol={}, price={}", binance_data.symbol, binance_data.price);
-
-    // Parse price as float for formatting
-    let price_float: f64 = match binance_data.price.parse() {
-        Ok(price) => price,
-        Err(e) => {
-            eprintln!("Failed to parse price as number: {}", e);
-            std::process::exit(1);
+    let out = match client.get(&url).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            match resp.json::<serde_json::Value>().await {
+                Ok(v) => {
+                    let price = v.get(id)
+                        .and_then(|m| m.get(vs))
+                        .and_then(|x| x.as_f64())
+                        .map(|n| n.to_string());
+                    Out {
+                        success: price.is_some(),
+                        symbol: sym,
+                        price,
+                        source: "coingecko",
+                        message: "OK".into(),
+                    }
+                }
+                Err(e) => Out {
+                    success: false,
+                    symbol: sym,
+                    price: None,
+                    source: "coingecko",
+                    message: format!("Invalid JSON from upstream: {e}"),
+                },
+            }
         }
+        Ok(resp) => Out {
+            success: false,
+            symbol: sym,
+            price: None,
+            source: "coingecko",
+            message: format!("Upstream status: {}", resp.status()),
+        },
+        Err(e) => Out {
+            success: false,
+            symbol: sym,
+            price: None,
+            source: "coingecko",
+            message: format!("HTTP request failed: {e}"),
+        },
     };
 
-    // Create formatted result
-    let result = PriceFeedResult {
-        symbol: binance_data.symbol.clone(),
-        price_usd: price_float,
-        raw_price: binance_data.price,
-        timestamp: chrono::Utc::now().to_rfc3339(),
-        source: "Binance API".to_string(),
-        certified: true,
-    };
+    // 6) SIEMPRE imprimir UN SOLO JSON
+    println!("{}", serde_json::to_string(&out).unwrap());
+}
 
-    // Display the certified price information
-    println!("\n✅ CERTIFIED PRICE FEED RESULT:");
-    println!("Symbol: {}", result.symbol);
-    println!("Price (USD): ${:.2}", result.price_usd);
-    println!("Raw Price: {}", result.raw_price);
-    println!("Timestamp: {}", result.timestamp);
-    println!("Source: {}", result.source);
-    println!("Certified: {}", result.certified);
-
-    // Output as JSON for programmatic use
-    println!("\nJSON Output:");
-    println!("{}", serde_json::to_string_pretty(&result)?);
-
-    println!("\n🎉 Price feed successfully certified and notarized in TEE!");
-
-    Ok(())
-} 
+fn parse_input(buf: &str) -> Input {
+    if buf.trim().is_empty() {
+        return Input::default();
+    }
+    // 1) { "params": { "symbol": "BTC-USD" } }
+    if let Ok(w) = serde_json::from_str::<Wrapper>(buf) {
+        if let Some(p) = w.params {
+            return p;
+        }
+    }
+    // 2) { "symbol": "BTC-USD" }
+    if let Ok(i) = serde_json::from_str::<Input>(buf) {
+        return i;
+    }
+    // 3) default si nada parsea
+    Input::default()
+}
